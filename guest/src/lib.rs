@@ -1,0 +1,762 @@
+//! Git Pusher guest for Press.
+//!
+//! The crate is named `ratatui` because the Rust frontend picks the crate that
+//! matches `steal( ratatui @ rust )`. It wraps the real `ratatui` crate
+//! (`ratatui_real`, built without crossterm) and draws a terminal UI with
+//! ratatui's `TestBackend`, writing ANSI frames to stdout.
+//!
+//! Guest code runs as WASM lowered into the native binary. Host bindings from
+//! `ecosystems/rust.toml` let the guest run `sh -c` through libc `system`, and
+//! raw WASI `fd_prestat_*` calls tell it the sandbox path used for temp files.
+//! Git commands run with the binary's working directory as the repository.
+
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ratatui_real::backend::TestBackend;
+use ratatui_real::layout::{Constraint, Layout};
+use ratatui_real::style::{Color, Modifier, Style};
+use ratatui_real::text::{Line, Span, Text};
+use ratatui_real::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui_real::{Frame, Terminal};
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+#[link(wasm_import_module = "wasi_snapshot_preview1")]
+extern "C" {
+    fn fd_prestat_get(fd: i32, buf: *mut u8) -> i32;
+    fn fd_prestat_dir_name(fd: i32, path: *mut u8, len: usize) -> i32;
+}
+
+#[link(wasm_import_module = "env")]
+extern "C" {
+    #[link_name = "gp_malloc"]
+    fn host_calloc(n: u64, size: u64) -> u64;
+    #[link_name = "gp_read"]
+    fn host_pread(fd: i32, buf: u64, n: u64, off: i64) -> i64;
+    #[link_name = "gp_system"]
+    fn host_system(cmd: u64) -> i32;
+    #[link_name = "gp_free"]
+    fn host_free(p: u64);
+    #[link_name = "gp_getpid"]
+    fn host_getpid() -> i32;
+}
+
+/// Path of the WASI preopen directory (the Rust sandbox). Temp files live
+/// there so guest `std::fs` can reach them; the shell sees the same path.
+fn preopen_dir() -> String {
+    let mut buf = [0u8; 8];
+    if unsafe { fd_prestat_get(3, buf.as_mut_ptr()) } != 0 {
+        return "/".to_string();
+    }
+    let len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    let mut name = vec![0u8; len];
+    if unsafe { fd_prestat_dir_name(3, name.as_mut_ptr(), len) } != 0 {
+        return "/".to_string();
+    }
+    String::from_utf8_lossy(&name).to_string()
+}
+
+/// Run a command line through the host `sh -c` and return its exit status.
+fn sh(command: &str) -> i32 {
+    let pid = unsafe { host_getpid() };
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = format!("{}/.gitpusher-cmd-{pid}-{n}.sh", preopen_dir());
+    let mut data = command.as_bytes().to_vec();
+    data.push(0);
+    if std::fs::write(&path, &data).is_err() {
+        return -1;
+    }
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(_) => return -1,
+    };
+    let fd = file.as_raw_fd();
+    let ptr = unsafe { host_calloc(1, data.len() as u64) };
+    if ptr == 0 {
+        let _ = std::fs::remove_file(&path);
+        return -2;
+    }
+    let got = unsafe { host_pread(fd, ptr, data.len() as u64, 0) };
+    let rc = if got == data.len() as i64 {
+        unsafe { host_system(ptr) }
+    } else {
+        -3
+    };
+    unsafe { host_free(ptr) };
+    let _ = std::fs::remove_file(&path);
+    rc
+}
+
+/// Run a command and capture stdout+stderr. Returns (exit status, output).
+fn capture(command: &str) -> (i32, String) {
+    let pid = unsafe { host_getpid() };
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let outfile = format!("{}/.gitpusher-out-{pid}-{n}.txt", preopen_dir());
+    let full = format!("{{ {command} ; }} > '{outfile}' 2>&1");
+    let rc = sh(&full);
+    let out = std::fs::read_to_string(&outfile).unwrap_or_default();
+    let _ = std::fs::remove_file(&outfile);
+    (rc, out)
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn color_sgr(color: Color, base: &str, bright: &str) -> String {
+    match color {
+        Color::Reset => String::new(),
+        Color::Black => format!(";{base}0"),
+        Color::Red => format!(";{base}1"),
+        Color::Green => format!(";{base}2"),
+        Color::Yellow => format!(";{base}3"),
+        Color::Blue => format!(";{base}4"),
+        Color::Magenta => format!(";{base}5"),
+        Color::Cyan => format!(";{base}6"),
+        Color::Gray => format!(";{base}7"),
+        Color::DarkGray => format!(";{bright}0"),
+        Color::LightRed => format!(";{bright}1"),
+        Color::LightGreen => format!(";{bright}2"),
+        Color::LightYellow => format!(";{bright}3"),
+        Color::LightBlue => format!(";{bright}4"),
+        Color::LightMagenta => format!(";{bright}5"),
+        Color::LightCyan => format!(";{bright}6"),
+        Color::White => format!(";{bright}7"),
+        Color::Rgb(r, g, b) => format!(";{base}8;2;{r};{g};{b}"),
+        Color::Indexed(i) => format!(";{base}8;5;{i}"),
+    }
+}
+
+/// Turn a ratatui buffer into one ANSI frame.
+fn frame_to_ansi(buf: &ratatui_real::buffer::Buffer) -> String {
+    let area = buf.area;
+    let cells = buf.content();
+    let mut out = String::from("\x1b[H");
+    let mut current = String::new();
+    for y in 0..area.height {
+        for x in 0..area.width {
+            let idx = (y * area.width + x) as usize;
+            let cell = &cells[idx];
+            let mut sgr = String::new();
+            sgr.push_str(&color_sgr(cell.fg, "3", "9"));
+            sgr.push_str(&color_sgr(cell.bg, "4", "10"));
+            if cell.modifier.contains(Modifier::BOLD) {
+                sgr.push_str(";1");
+            }
+            if cell.modifier.contains(Modifier::DIM) {
+                sgr.push_str(";2");
+            }
+            if cell.modifier.contains(Modifier::ITALIC) {
+                sgr.push_str(";3");
+            }
+            if cell.modifier.contains(Modifier::UNDERLINED) {
+                sgr.push_str(";4");
+            }
+            if cell.modifier.contains(Modifier::REVERSED) {
+                sgr.push_str(";7");
+            }
+            if sgr != current {
+                out.push_str("\x1b[0");
+                out.push_str(&sgr);
+                out.push('m');
+                current = sgr;
+            }
+            out.push_str(cell.symbol());
+        }
+        out.push_str("\x1b[0m\r\n");
+        current.clear();
+    }
+    out
+}
+
+#[derive(Clone)]
+struct FileEntry {
+    code: String,
+    path: String,
+}
+
+struct App {
+    in_repo: bool,
+    root: String,
+    branch: String,
+    tracking: String,
+    remotes: Vec<String>,
+    remote_idx: usize,
+    files: Vec<FileEntry>,
+    selected: usize,
+    recent: Vec<String>,
+    message: String,
+    editing: bool,
+    log_title: String,
+    log: Vec<String>,
+    note: String,
+}
+
+impl App {
+    fn new() -> App {
+        App {
+            in_repo: false,
+            root: String::new(),
+            branch: String::from("?"),
+            tracking: String::new(),
+            remotes: Vec::new(),
+            remote_idx: 0,
+            files: Vec::new(),
+            selected: 0,
+            recent: Vec::new(),
+            message: String::new(),
+            editing: false,
+            log_title: String::from(" git output "),
+            log: Vec::new(),
+            note: String::from("Press r to refresh. q quits."),
+        }
+    }
+
+    fn refresh(&mut self) {
+        let (rc, root) = capture("git rev-parse --show-toplevel");
+        self.in_repo = rc == 0;
+        self.root = root.trim().to_string();
+        if !self.in_repo {
+            self.branch = String::from("?");
+            self.tracking.clear();
+            self.remotes.clear();
+            self.files.clear();
+            self.recent.clear();
+            self.note = String::from("Not a git repository (run from inside one).");
+            return;
+        }
+        let (_, st) = capture("git status --porcelain=v1 -b");
+        self.files.clear();
+        self.tracking.clear();
+        for (i, line) in st.lines().enumerate() {
+            if i == 0 && line.starts_with("## ") {
+                let rest = &line[3..];
+                if let Some(b) = rest.strip_prefix("No commits yet on ") {
+                    self.branch = b.to_string();
+                } else if let Some(b) = rest.strip_prefix("Initial commit on ") {
+                    self.branch = b.to_string();
+                } else if rest.starts_with("HEAD (no branch)") {
+                    self.branch = String::from("(detached)");
+                } else if let Some((b, t)) = rest.split_once("...") {
+                    self.branch = b.to_string();
+                    self.tracking = t.to_string();
+                } else {
+                    self.branch = rest.to_string();
+                }
+            } else if line.len() >= 4 {
+                self.files.push(FileEntry {
+                    code: line[..2].to_string(),
+                    path: line[3..].to_string(),
+                });
+            }
+        }
+        let (_, rem) = capture("git remote");
+        self.remotes = rem
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if self.remote_idx >= self.remotes.len() {
+            self.remote_idx = 0;
+        }
+        if self.selected >= self.files.len() {
+            self.selected = self.files.len().saturating_sub(1);
+        }
+        let (_, head) = capture("git log --oneline -4");
+        self.recent = head
+            .lines()
+            .map(|l| l.to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+    }
+
+    fn set_output(&mut self, title: String, rc: i32, out: &str) {
+        self.log_title = title;
+        self.log = out.lines().map(|l| l.to_string()).collect();
+        if self.log.is_empty() {
+            self.log.push(format!("(exit status {rc})"));
+        }
+    }
+
+    fn stage_all(&mut self) {
+        if !self.in_repo {
+            self.note = String::from("Not a git repository.");
+            return;
+        }
+        let (rc, out) = capture("git add -A");
+        self.set_output(String::from("$ git add -A"), rc, &out);
+        self.note = if rc == 0 {
+            String::from("Staged all changes.")
+        } else {
+            format!("git add failed (exit {rc}).")
+        };
+        self.refresh();
+    }
+
+    fn commit(&mut self) {
+        if !self.in_repo {
+            self.note = String::from("Not a git repository.");
+            return;
+        }
+        let msg = self.message.trim().to_string();
+        if msg.is_empty() {
+            self.note = String::from("No commit message. Press m and type one.");
+            return;
+        }
+        let cmd = format!("git commit -m {}", sh_quote(&msg));
+        let (rc, out) = capture(&cmd);
+        self.set_output(format!("$ {cmd}"), rc, &out);
+        if rc == 0 {
+            self.note = String::from("Committed.");
+            self.message.clear();
+        } else {
+            self.note = format!("Commit failed (exit {rc}). Stage changes with a first.");
+        }
+        self.refresh();
+    }
+
+    fn push(&mut self) {
+        if !self.in_repo {
+            self.note = String::from("Not a git repository.");
+            return;
+        }
+        if self.remotes.is_empty() {
+            self.note = String::from("No remotes. Add one with: git remote add origin <url>");
+            return;
+        }
+        let remote = self.remotes[self.remote_idx].clone();
+        let branch = if self.branch.is_empty() || self.branch == "?" || self.branch == "(detached)" {
+            String::from("HEAD")
+        } else {
+            self.branch.clone()
+        };
+        let cmd = format!("git push {} {}", sh_quote(&remote), sh_quote(&branch));
+        let (rc, out) = capture(&cmd);
+        self.set_output(format!("$ {cmd}"), rc, &out);
+        self.note = if rc == 0 {
+            format!("Pushed {branch} to {remote}.")
+        } else {
+            format!("Push failed (exit {rc}). See git output.")
+        };
+        self.refresh();
+    }
+}
+
+fn file_color(code: &str) -> Color {
+    if code == "??" {
+        return Color::Yellow;
+    }
+    let first = code.chars().next().unwrap_or(' ');
+    if first != ' ' && first != '?' {
+        Color::Green
+    } else {
+        Color::LightRed
+    }
+}
+
+fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let chunks = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(6),
+        Constraint::Length(3),
+        Constraint::Length(2),
+    ])
+    .split(area);
+
+    // Header
+    let remote_text = if app.remotes.is_empty() {
+        String::from("(no remote)")
+    } else {
+        format!("remote: {}", app.remotes[app.remote_idx])
+    };
+    let tracking = if app.tracking.is_empty() {
+        String::new()
+    } else {
+        format!("  tracking: {}", app.tracking)
+    };
+    let header = Paragraph::new(Text::from(vec![
+        Line::from(vec![
+            Span::styled(
+                app.root.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                format!("branch: {}", app.branch),
+                Style::default().fg(Color::LightGreen),
+            ),
+            Span::raw(tracking),
+        ]),
+        Line::from(vec![
+            Span::styled(remote_text, Style::default().fg(Color::LightMagenta)),
+            Span::raw("   "),
+            Span::styled(
+                if app.files.is_empty() {
+                    String::from("working tree clean")
+                } else {
+                    format!("{} changed file(s)", app.files.len())
+                },
+                Style::default().fg(Color::Gray),
+            ),
+        ]),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Git Pusher ")
+            .title_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(header, chunks[0]);
+
+    // Main split: files list | output
+    let main = Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(chunks[1]);
+
+    // Files list
+    let files_title = format!(" Changes ({}) ", app.files.len());
+    let files_block = Block::default()
+        .borders(Borders::ALL)
+        .title(files_title)
+        .border_style(Style::default().fg(Color::DarkGray));
+    if !app.in_repo {
+        let p = Paragraph::new("Not a git repository.\nRun gitpusher inside a git work tree.")
+            .style(Style::default().fg(Color::LightRed))
+            .block(files_block)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(p, main[0]);
+    } else if app.files.is_empty() {
+        let p = Paragraph::new("No changes.")
+            .style(Style::default().fg(Color::DarkGray))
+            .block(files_block);
+        frame.render_widget(p, main[0]);
+    } else {
+        let inner_h = main[0].height.saturating_sub(2) as usize;
+        let start = if app.selected >= inner_h {
+            app.selected + 1 - inner_h
+        } else {
+            0
+        };
+        let items: Vec<ListItem> = app
+            .files
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(inner_h)
+            .map(|(i, f)| {
+                let mut style = Style::default().fg(file_color(&f.code));
+                if i == app.selected {
+                    style = style
+                        .bg(Color::DarkGray)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD);
+                }
+                let tag = match f.code.as_str() {
+                    "??" => "new",
+                    " M" | "MM" => "mod",
+                    "M " | "MM" => "staged",
+                    "A " => "added",
+                    "D " | " D" => "deleted",
+                    "R " => "renamed",
+                    _ => "",
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{} ", f.code), style.add_modifier(Modifier::BOLD)),
+                    Span::raw(f.path.clone()),
+                    Span::styled(format!("  {tag}"), Style::default().fg(Color::DarkGray)),
+                ]))
+                .style(style)
+            })
+            .collect();
+        let list = List::new(items).block(files_block);
+        frame.render_widget(list, main[0]);
+    }
+
+    // Output pane
+    let out_block = Block::default()
+        .borders(Borders::ALL)
+        .title(app.log_title.clone())
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner_h = main[1].height.saturating_sub(2) as usize;
+    let mut out_lines: Vec<Line> = Vec::new();
+    if !app.recent.is_empty() && app.log.is_empty() {
+        out_lines.push(Line::from(Span::styled(
+            "recent commits:",
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for r in &app.recent {
+            out_lines.push(Line::from(Span::styled(
+                r.clone(),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+    }
+    let log_start = app.log.len().saturating_sub(inner_h);
+    for l in app.log.iter().skip(log_start) {
+        let color = if l.starts_with("error:") || l.contains("fatal:") || l.contains("rejected") {
+            Color::LightRed
+        } else if l.contains("->") || l.contains("To ") {
+            Color::LightGreen
+        } else {
+            Color::Reset
+        };
+        out_lines.push(Line::from(Span::styled(l.clone(), Style::default().fg(color))));
+    }
+    let out_para = Paragraph::new(Text::from(out_lines))
+        .block(out_block)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(out_para, main[1]);
+
+    // Commit message box
+    let msg_title = if app.editing {
+        " Commit message  [Enter save] "
+    } else {
+        " Commit message  [m edit] "
+    };
+    let msg_block = Block::default()
+        .borders(Borders::ALL)
+        .title(msg_title)
+        .border_style(Style::default().fg(if app.editing {
+            Color::LightYellow
+        } else {
+            Color::DarkGray
+        }));
+    let msg_text = if app.message.is_empty() {
+        if app.editing {
+            Text::from(Line::from(vec![
+                Span::styled("> ", Style::default().fg(Color::LightYellow)),
+                Span::styled("_", Style::default().fg(Color::LightYellow)),
+            ]))
+        } else {
+            Text::from(Line::from(Span::styled(
+                "no message (press m)",
+                Style::default().fg(Color::DarkGray),
+            )))
+        }
+    } else {
+        let mut spans = vec![Span::raw(app.message.clone())];
+        if app.editing {
+            spans.push(Span::styled("_", Style::default().fg(Color::LightYellow)));
+        }
+        Text::from(Line::from(spans))
+    };
+    let msg_para = Paragraph::new(msg_text)
+        .block(msg_block)
+        .style(Style::default().fg(if app.editing {
+            Color::LightYellow
+        } else {
+            Color::White
+        }));
+    frame.render_widget(msg_para, chunks[2]);
+
+    // Footer
+    let keys = if app.editing {
+        "type message  |  Enter save  |  Backspace delete  |  Ctrl-C quit"
+    } else {
+        "a stage  c commit  p push  m msg  r refresh  h/l remote  k/j file  q quit"
+    };
+    let footer = Paragraph::new(Text::from(vec![
+        Line::from(Span::styled(
+            keys,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            app.note.clone(),
+            Style::default().fg(Color::Yellow),
+        )),
+    ]));
+    frame.render_widget(footer, chunks[3]);
+}
+
+enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Backspace,
+    Char(u8),
+    CtrlC,
+    Other,
+}
+
+fn read_byte() -> Option<u8> {
+    use std::io::Read;
+    let mut b = [0u8; 1];
+    match std::io::stdin().read(&mut b) {
+        Ok(1) => Some(b[0]),
+        _ => None,
+    }
+}
+
+fn read_key() -> Option<Key> {
+    let b = read_byte()?;
+    match b {
+        3 => Some(Key::CtrlC),
+        13 | 10 => Some(Key::Enter),
+        127 | 8 => Some(Key::Backspace),
+        0x1b => {
+            let b2 = read_byte()?;
+            if b2 == b'[' || b2 == b'O' {
+                let b3 = read_byte()?;
+                Some(match b3 {
+                    b'A' => Key::Up,
+                    b'B' => Key::Down,
+                    b'C' => Key::Right,
+                    b'D' => Key::Left,
+                    _ => Key::Other,
+                })
+            } else {
+                Some(Key::Other)
+            }
+        }
+        32..=126 => Some(Key::Char(b)),
+        _ => Some(Key::Other),
+    }
+}
+
+fn terminal_size() -> (u16, u16) {
+    let (rc, out) = capture("stty size < /dev/tty 2>/dev/null");
+    if rc == 0 {
+        let mut it = out.split_whitespace();
+        if let (Some(r), Some(c)) = (it.next(), it.next()) {
+            if let (Ok(r), Ok(c)) = (r.parse::<u16>(), c.parse::<u16>()) {
+                if r >= 10 && c >= 40 {
+                    return (c, r);
+                }
+            }
+        }
+    }
+    (80, 24)
+}
+
+fn plain_report(app: &App) {
+    print!("Git Pusher - {}\n", app.root);
+    print!("Branch: {}\n", app.branch);
+    if !app.tracking.is_empty() {
+        print!("Tracking: {}\n", app.tracking);
+    }
+    if app.remotes.is_empty() {
+        print!("Remotes: (none)\n");
+    } else {
+        print!("Remotes: {}\n", app.remotes.join(", "));
+    }
+    print!("Changes ({}):\n", app.files.len());
+    for f in &app.files {
+        print!("  {} {}\n", f.code, f.path);
+    }
+    if app.files.is_empty() {
+        print!("  (clean)\n");
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn run_tui(app: &mut App) -> i32 {
+    let (w, h) = terminal_size();
+    let backend = TestBackend::new(w, h);
+    let mut terminal = match Terminal::new(backend) {
+        Ok(t) => t,
+        Err(_) => {
+            plain_report(app);
+            return 1;
+        }
+    };
+    sh("stty raw -echo < /dev/tty");
+    print!("\x1b[?1049h\x1b[?25l\x1b[2J");
+    let _ = std::io::stdout().flush();
+
+    let mut quit = false;
+    while !quit {
+        if terminal.draw(|frame| draw(frame, app)).is_err() {
+            break;
+        }
+        let ansi = frame_to_ansi(terminal.backend().buffer());
+        print!("{ansi}");
+        let _ = std::io::stdout().flush();
+
+        let Some(key) = read_key() else { break };
+        match key {
+            Key::CtrlC => quit = true,
+            Key::Char(b'q') if !app.editing => quit = true,
+            Key::Char(b'm') if !app.editing => {
+                app.editing = true;
+                app.note = String::from("Type the commit message, then press Enter.");
+            }
+            Key::Char(b'a') if !app.editing => app.stage_all(),
+            Key::Char(b'c') if !app.editing => app.commit(),
+            Key::Char(b'p') if !app.editing => app.push(),
+            Key::Char(b'r') if !app.editing => {
+                app.refresh();
+                app.note = String::from("Refreshed.");
+            }
+            Key::Char(b'k') | Key::Up if !app.editing => {
+                if app.selected > 0 {
+                    app.selected -= 1;
+                }
+            }
+            Key::Char(b'j') | Key::Down if !app.editing => {
+                if app.selected + 1 < app.files.len() {
+                    app.selected += 1;
+                }
+            }
+            Key::Char(b'h') | Key::Left if !app.editing => {
+                if app.remote_idx > 0 {
+                    app.remote_idx -= 1;
+                }
+            }
+            Key::Char(b'l') | Key::Right if !app.editing => {
+                if app.remote_idx + 1 < app.remotes.len() {
+                    app.remote_idx += 1;
+                }
+            }
+            Key::Char(ch) if app.editing => {
+                if app.message.len() < 200 {
+                    app.message.push(ch as char);
+                }
+            }
+            Key::Backspace if app.editing => {
+                app.message.pop();
+            }
+            Key::Enter if app.editing => {
+                app.editing = false;
+                if app.message.trim().is_empty() {
+                    app.note = String::from("Message is empty. Press m to type one.");
+                } else {
+                    app.note = String::from("Message saved. Press c to commit.");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    sh("stty sane < /dev/tty");
+    print!("\x1b[0m\x1b[?25h\x1b[?1049l");
+    let _ = std::io::stdout().flush();
+    0
+}
+
+/// Entry point called from Press as `gitpusher_run()@rust`.
+pub fn gitpusher_run() -> i32 {
+    let mut app = App::new();
+    app.refresh();
+    let is_tty = sh("test -t 0 && test -t 1") == 0;
+    if !is_tty {
+        plain_report(&app);
+        return 0;
+    }
+    run_tui(&mut app)
+}

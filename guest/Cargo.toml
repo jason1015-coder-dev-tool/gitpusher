@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "ratatui"
+version = "0.1.0"
+edition = "2021"
+description = "Press git pusher guest: ratatui terminal UI that stages, commits and pushes a git repository."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+ratatui_real = { package = "ratatui", version = "=0.29.0", default-features = false }

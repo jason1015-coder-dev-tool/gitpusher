@@ -1,0 +1,14 @@
+# Press build artifacts
+/gitpusher
+/press
+/press.ll
+/press.o
+/press_unit_*.o
+/press_plugins_gen.rs
+/pressINDEX/
+/press-dictionary.md
+/bin/
+/dist/
+/target/
+/tmp/
+/.tmp-test/

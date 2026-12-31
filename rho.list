@@ -1,0 +1,15 @@
+{
+  "binary": "gitpusher",
+  "languages": {
+    "rust": [
+      {
+        "language": "rust",
+        "library": "ratatui",
+        "command": null
+      }
+    ]
+  },
+  "runtimes": {},
+  "bridge": [],
+  "plugins": false
+}

@@ -1,0 +1,20 @@
+key = "rust"
+name = "Rust"
+manager = "cargo"
+install = "cd {sandbox} && { test -f Cargo.toml || cargo init --lib --name press-env; } && CARGO_HOME={sandbox}/cargo cargo add {lib} && CARGO_HOME={sandbox}/cargo cargo fetch"
+tool = "cargo --version"
+pkg_apt = "cargo"
+pkg_dnf = "cargo"
+pkg_zypper = "cargo"
+pkg_pacman = "rust"
+shim = "libpress_shim_rust.so"
+frontend = "press_wasm_compiler rust {lib} {sandbox} {output}"
+frontend_tool = "press_wasm_compiler --version"
+frontend_version = "press_wasm_compiler --version"
+threadsafe = "free"
+runtime = "rust-wasm32-wasip1"
+wasm_target = "wasm32-wasip1"
+imports = ["press", "wasi_snapshot_preview1"]
+# Host libc bindings used by the guest to run git and own its command buffer.
+# The wasm import names avoid symbols wasm_lower already declares in-module.
+frontend_imports = ["env.gp_system=system", "env.gp_malloc=calloc", "env.gp_read=pread", "env.gp_free=__libc_free", "env.gp_getpid=getpid"]

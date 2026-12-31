@@ -1,0 +1,6 @@
+# Git Pusher: a terminal UI for staging, committing and pushing a git repo.
+#
+# The `ratatui` guest crate lives in guest/ (package `ratatui`). It wraps the
+# real ratatui crate and draws the UI, runs the git commands and reports back.
+steal( ratatui @ rust )
+gitpusher_run()@rust
