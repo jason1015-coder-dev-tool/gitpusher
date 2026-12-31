@@ -175,6 +175,14 @@ fn frame_to_ansi(buf: &ratatui_real::buffer::Buffer) -> String {
 struct FileEntry {
     code: String,
     path: String,
+    checked: bool,
+}
+
+impl FileEntry {
+    /// porcelain XY code: X is the index state, Y is the worktree state.
+    fn is_staged(&self) -> bool {
+        matches!(self.code.chars().next(), Some(c) if c != ' ' && c != '?' && c != '!')
+    }
 }
 
 struct App {
@@ -210,7 +218,7 @@ impl App {
             editing: false,
             log_title: String::from(" git output "),
             log: Vec::new(),
-            note: String::from("Press r to refresh. q quits."),
+            note: String::from("Space tick/untick. m message. c commit. p commit & push."),
         }
     }
 
@@ -228,6 +236,11 @@ impl App {
             return;
         }
         let (_, st) = capture("git status --porcelain=v1 -b");
+        let old_checked: std::collections::HashMap<String, bool> = self
+            .files
+            .iter()
+            .map(|f| (f.path.clone(), f.checked))
+            .collect();
         self.files.clear();
         self.tracking.clear();
         for (i, line) in st.lines().enumerate() {
@@ -246,10 +259,23 @@ impl App {
                     self.branch = rest.to_string();
                 }
             } else if line.len() >= 4 {
-                self.files.push(FileEntry {
-                    code: line[..2].to_string(),
-                    path: line[3..].to_string(),
-                });
+                let code = line[..2].to_string();
+                let raw = &line[3..];
+                // Renames/copies in porcelain v1 are `old -> new`; use the new path.
+                let path = raw
+                    .split_once(" -> ")
+                    .map(|(_, dst)| dst)
+                    .unwrap_or(raw)
+                    .to_string();
+                let checked = old_checked
+                    .get(&path)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        matches!(code.chars().next(), Some(c) if c != ' ' && c != '?' && c != '!')
+                    });
+                if !self.files.iter().any(|f| f.path == path) {
+                    self.files.push(FileEntry { code, path, checked });
+                }
             }
         }
         let (_, rem) = capture("git remote");
@@ -280,51 +306,95 @@ impl App {
         }
     }
 
-    fn stage_all(&mut self) {
-        if !self.in_repo {
-            self.note = String::from("Not a git repository.");
+    fn checked_paths(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|f| f.checked)
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// Tick or untick the currently selected file. Ticking stages the path;
+    /// unticking removes it from the index so it is left out of the commit.
+    fn toggle_selected(&mut self) {
+        if !self.in_repo || self.files.is_empty() {
             return;
         }
-        let (rc, out) = capture("git add -A");
-        self.set_output(String::from("$ git add -A"), rc, &out);
-        self.note = if rc == 0 {
-            String::from("Staged all changes.")
+        let entry = self.files[self.selected].clone();
+        let path = sh_quote(&entry.path);
+        let (rc, out) = if !entry.checked {
+            let cmd = format!("git add -- {path}");
+            let (rc, out) = capture(&cmd);
+            self.set_output(format!("$ {cmd}"), rc, &out);
+            (rc, out)
         } else {
-            format!("git add failed (exit {rc}).")
+            let (has_head, _) = capture(&format!("git cat-file -e HEAD:{path}"));
+            let cmd = if has_head == 0 {
+                format!("git restore --staged -- {path}")
+            } else {
+                format!("git rm --cached -q -- {path}")
+            };
+            let (rc, out) = capture(&cmd);
+            self.set_output(format!("$ {cmd}"), rc, &out);
+            (rc, out)
         };
+        if rc == 0 {
+            self.files[self.selected].checked = !entry.checked;
+            self.note = if entry.checked {
+                format!("Unticked {}", entry.path)
+            } else {
+                format!("Ticked {}", entry.path)
+            };
+        } else {
+            self.note = format!("Could not update {} (exit {rc}).", entry.path);
+        }
         self.refresh();
     }
 
-    fn commit(&mut self) {
+    /// Commit the ticked files with the current commit message.
+    fn commit_selected(&mut self) -> bool {
         if !self.in_repo {
             self.note = String::from("Not a git repository.");
-            return;
+            return false;
+        }
+        let paths = self.checked_paths();
+        if paths.is_empty() {
+            self.note = String::from("No files ticked. Press Space to tick files.");
+            return false;
         }
         let msg = self.message.trim().to_string();
         if msg.is_empty() {
             self.note = String::from("No commit message. Press m and type one.");
-            return;
+            return false;
         }
-        let cmd = format!("git commit -m {}", sh_quote(&msg));
+        let mut cmd = format!("git commit -m {}", sh_quote(&msg));
+        cmd.push_str(" --");
+        for p in &paths {
+            cmd.push(' ');
+            cmd.push_str(&sh_quote(p));
+        }
         let (rc, out) = capture(&cmd);
         self.set_output(format!("$ {cmd}"), rc, &out);
         if rc == 0 {
-            self.note = String::from("Committed.");
+            self.note = format!("Committed {} file(s).", paths.len());
             self.message.clear();
+            self.refresh();
+            true
         } else {
-            self.note = format!("Commit failed (exit {rc}). Stage changes with a first.");
+            self.note = format!("Commit failed (exit {rc}). See git output.");
+            self.refresh();
+            false
         }
-        self.refresh();
     }
 
-    fn push(&mut self) {
+    fn push(&mut self) -> bool {
         if !self.in_repo {
             self.note = String::from("Not a git repository.");
-            return;
+            return false;
         }
         if self.remotes.is_empty() {
             self.note = String::from("No remotes. Add one with: git remote add origin <url>");
-            return;
+            return false;
         }
         let remote = self.remotes[self.remote_idx].clone();
         let branch = if self.branch.is_empty() || self.branch == "?" || self.branch == "(detached)" {
@@ -341,6 +411,18 @@ impl App {
             format!("Push failed (exit {rc}). See git output.")
         };
         self.refresh();
+        rc == 0
+    }
+
+    /// Commit the ticked files, then push that branch to the selected remote.
+    fn commit_and_push(&mut self) {
+        if self.remotes.is_empty() {
+            self.note = String::from("No remotes. Add one with: git remote add origin <url>");
+            return;
+        }
+        if self.commit_selected() {
+            self.push();
+        }
     }
 }
 
@@ -362,7 +444,7 @@ fn draw(frame: &mut Frame, app: &App) {
         Constraint::Length(4),
         Constraint::Min(6),
         Constraint::Length(3),
-        Constraint::Length(2),
+        Constraint::Length(3),
     ])
     .split(area);
 
@@ -399,7 +481,11 @@ fn draw(frame: &mut Frame, app: &App) {
                 if app.files.is_empty() {
                     String::from("working tree clean")
                 } else {
-                    format!("{} changed file(s)", app.files.len())
+                    format!(
+                        "{} changed file(s), {} ticked",
+                        app.files.len(),
+                        app.checked_paths().len()
+                    )
                 },
                 Style::default().fg(Color::Gray),
             ),
@@ -471,6 +557,20 @@ fn draw(frame: &mut Frame, app: &App) {
                     _ => "",
                 };
                 ListItem::new(Line::from(vec![
+                    Span::styled(
+                        if f.checked {
+                            String::from("[x] ")
+                        } else {
+                            String::from("[ ] ")
+                        },
+                        Style::default()
+                            .fg(if f.checked {
+                                Color::LightGreen
+                            } else {
+                                Color::DarkGray
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(format!("{} ", f.code), style.add_modifier(Modifier::BOLD)),
                     Span::raw(f.path.clone()),
                     Span::styled(format!("  {tag}"), Style::default().fg(Color::DarkGray)),
@@ -562,24 +662,36 @@ fn draw(frame: &mut Frame, app: &App) {
     frame.render_widget(msg_para, chunks[2]);
 
     // Footer
-    let keys = if app.editing {
-        "type message  |  Enter save  |  Backspace delete  |  Ctrl-C quit"
+    let footer_lines = if app.editing {
+        vec![
+            Line::from(Span::styled(
+                "type message  |  Enter save  |  Backspace delete  |  Ctrl-C quit",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(String::new()),
+        ]
     } else {
-        "a stage  c commit  p push  m msg  r refresh  h/l remote  k/j file  q quit"
+        vec![
+            Line::from(Span::styled(
+                "[Space] tick/untick   [m] message   [c] commit   [p] commit & push",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "k/j file   h/l remote   r refresh   q quit",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ]
     };
-    let footer = Paragraph::new(Text::from(vec![
-        Line::from(Span::styled(
-            keys,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            app.note.clone(),
-            Style::default().fg(Color::Yellow),
-        )),
-    ]));
-    frame.render_widget(footer, chunks[3]);
+    let mut lines = footer_lines;
+    lines.push(Line::from(Span::styled(
+        app.note.clone(),
+        Style::default().fg(Color::Yellow),
+    )));
+    frame.render_widget(Paragraph::new(Text::from(lines)), chunks[3]);
 }
 
 enum Key {
@@ -657,7 +769,12 @@ fn plain_report(app: &App) {
     }
     print!("Changes ({}):\n", app.files.len());
     for f in &app.files {
-        print!("  {} {}\n", f.code, f.path);
+        print!(
+            "  [{}] {} {}\n",
+            if f.checked { 'x' } else { ' ' },
+            f.code,
+            f.path
+        );
     }
     if app.files.is_empty() {
         print!("  (clean)\n");
@@ -696,9 +813,11 @@ fn run_tui(app: &mut App) -> i32 {
                 app.editing = true;
                 app.note = String::from("Type the commit message, then press Enter.");
             }
-            Key::Char(b'a') if !app.editing => app.stage_all(),
-            Key::Char(b'c') if !app.editing => app.commit(),
-            Key::Char(b'p') if !app.editing => app.push(),
+            Key::Char(b' ') if !app.editing => app.toggle_selected(),
+            Key::Char(b'c') if !app.editing => {
+                app.commit_selected();
+            }
+            Key::Char(b'p') if !app.editing => app.commit_and_push(),
             Key::Char(b'r') if !app.editing => {
                 app.refresh();
                 app.note = String::from("Refreshed.");

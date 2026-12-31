@@ -4,15 +4,16 @@ A terminal UI (TUI) git pusher, built with
 [Press](https://github.com/press-lang/press) and
 [ratatui](https://ratatui.rs/).
 
-Run `gitp` inside a git work tree. It shows the branch, remotes and
-changed files, lets you stage everything, write a commit message, commit, and
-push to the selected remote.
+Run `gitp` inside a git work tree. It tracks uncommitted changes, lets you tick
+or untick individual files, write a commit message, and then either commit the
+ticked files or commit and push to the selected remote.
 
 ## Features
 
-- Branch, tracking state, remotes and changed files at a glance
+- Branch, tracking state, remotes and uncommitted changes at a glance
 - Pick the remote with `h`/`l` (or ←/→)
-- Stage all changes (`a`), commit with a message (`m` then `c`), push (`p`)
+- Tick/untick files with `Space`; ticking stages the file, unticking unstages it
+- Write a commit message with `m`, then choose `[c] commit` or `[p] commit & push`
 - git command output and errors shown in the output pane
 - Plain-text status report when stdin or stdout is not a terminal
 - Built with a Press program (`pressSRC/main.pressl`) that steals a Rust
@@ -38,10 +39,10 @@ the deb, rpm and Arch packages, or via the local `./gitp` launcher).
 
 | Key | Action |
 | --- | --- |
-| `a` | Stage all changes (`git add -A`) |
+| `Space` | Tick/untick the selected file (`git add` / unstage) |
 | `m` | Edit the commit message; `Enter` saves, `Backspace` deletes |
-| `c` | Commit staged changes with the saved message |
-| `p` | Push the current branch to the selected remote |
+| `c` | Commit the ticked files with the saved message |
+| `p` | Commit the ticked files and push to the selected remote |
 | `h` / `l`, ← / → | Select the remote |
 | `k` / `j`, ↑ / ↓ | Select a changed file |
 | `r` | Refresh status |
