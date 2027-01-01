@@ -10,5 +10,6 @@
 /bin/
 /dist/
 /target/
+/guest/target/
 /tmp/
 /.tmp-test/

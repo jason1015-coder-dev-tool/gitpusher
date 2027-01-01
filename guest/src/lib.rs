@@ -117,10 +117,12 @@ fn capture_in(dir: &str, command: &str) -> (i32, String) {
     ))
 }
 
-/// Find local git repositories under $PWD and $HOME (up to 5 levels deep).
-/// Heavy build and cache directories are skipped so the search stays fast.
+/// Find local git repositories across the whole file system (up to 6 levels
+/// deep), so the list is the same no matter where gitp is started. System and
+/// heavy build/cache directories are skipped so the search stays fast. $PWD is
+/// always searched too, even when it sits under a skipped directory.
 fn find_repos() -> Vec<String> {
-    let cmd = "find \"$PWD\" \"$HOME\" -maxdepth 5 \\( -name node_modules -o -name target -o -name .cache -o -name .cargo -o -name .rustup -o -name .local -o -name .npm -o -name .nvm \\) -prune -o -name .git -print 2>/dev/null";
+    let cmd = "find / \"$PWD\" -maxdepth 6 \\( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /snap -o -path /usr -o -path /var -o -path /etc -o -path /lib -o -path /lib64 -o -path /bin -o -path /sbin -o -path /boot \\) -prune -o \\( -name node_modules -o -name target -o -name .cache -o -name .cargo -o -name .rustup -o -name .local -o -name .npm -o -name .nvm \\) -prune -o -name .git -print 2>/dev/null";
     let (_, out) = capture(cmd);
     let mut found: Vec<String> = out
         .lines()
@@ -130,6 +132,42 @@ fn find_repos() -> Vec<String> {
     found.sort();
     found.dedup();
     found
+}
+
+/// Path of the file that remembers the last opened repository, so the next run
+/// continues from it. It lives in the user's config directory, not in the cwd.
+fn last_repo_file() -> String {
+    let (_, base) = capture("printf '%s' \"${XDG_CONFIG_HOME:-$HOME/.config}\"");
+    let base = base.trim();
+    if base.is_empty() {
+        return String::new();
+    }
+    format!("{base}/gitpusher/last-repo")
+}
+
+fn read_last_repo() -> String {
+    let path = last_repo_file();
+    if path.is_empty() {
+        return String::new();
+    }
+    let (rc, out) = capture(&format!("cat {} 2>/dev/null", sh_quote(&path)));
+    if rc == 0 {
+        out.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn save_last_repo(repo: &str) {
+    let path = last_repo_file();
+    if path.is_empty() || repo.is_empty() {
+        return;
+    }
+    let q = sh_quote(&path);
+    capture(&format!(
+        "mkdir -p \"$(dirname {q})\" && printf '%s' {} > {q}",
+        sh_quote(repo)
+    ));
 }
 
 fn color_sgr(color: Color, base: &str, bright: &str) -> String {
@@ -157,38 +195,54 @@ fn color_sgr(color: Color, base: &str, bright: &str) -> String {
 }
 
 /// Turn a ratatui buffer into one ANSI frame.
+/// The color string is rebuilt only when the color changes, so the cell loop
+/// does not call helper functions for every cell.
 fn frame_to_ansi(buf: &ratatui_real::buffer::Buffer) -> String {
     let area = buf.area;
     let cells = buf.content();
     let mut out = String::from("\x1b[H");
     let mut current = String::new();
+    let mut sgr = String::new();
     for y in 0..area.height {
+        let mut prev_fg = Color::Reset;
+        let mut prev_bg = Color::Reset;
+        let mut prev_mod = Modifier::empty();
         for x in 0..area.width {
             let idx = (y * area.width + x) as usize;
             let cell = &cells[idx];
-            let mut sgr = String::new();
-            sgr.push_str(&color_sgr(cell.fg, "3", "9"));
-            sgr.push_str(&color_sgr(cell.bg, "4", "10"));
-            if cell.modifier.contains(Modifier::BOLD) {
-                sgr.push_str(";1");
-            }
-            if cell.modifier.contains(Modifier::DIM) {
-                sgr.push_str(";2");
-            }
-            if cell.modifier.contains(Modifier::ITALIC) {
-                sgr.push_str(";3");
-            }
-            if cell.modifier.contains(Modifier::UNDERLINED) {
-                sgr.push_str(";4");
-            }
-            if cell.modifier.contains(Modifier::REVERSED) {
-                sgr.push_str(";7");
-            }
-            if sgr != current {
+            let mods = cell.modifier
+                & (Modifier::BOLD
+                    | Modifier::DIM
+                    | Modifier::ITALIC
+                    | Modifier::UNDERLINED
+                    | Modifier::REVERSED);
+            if cell.fg != prev_fg || cell.bg != prev_bg || mods != prev_mod {
+                sgr.clear();
+                sgr.push_str(&color_sgr(cell.fg, "3", "9"));
+                sgr.push_str(&color_sgr(cell.bg, "4", "10"));
+                if mods.contains(Modifier::BOLD) {
+                    sgr.push_str(";1");
+                }
+                if mods.contains(Modifier::DIM) {
+                    sgr.push_str(";2");
+                }
+                if mods.contains(Modifier::ITALIC) {
+                    sgr.push_str(";3");
+                }
+                if mods.contains(Modifier::UNDERLINED) {
+                    sgr.push_str(";4");
+                }
+                if mods.contains(Modifier::REVERSED) {
+                    sgr.push_str(";7");
+                }
                 out.push_str("\x1b[0");
                 out.push_str(&sgr);
                 out.push('m');
-                current = sgr;
+                current.clear();
+                current.push_str(&sgr);
+                prev_fg = cell.fg;
+                prev_bg = cell.bg;
+                prev_mod = mods;
             }
             out.push_str(cell.symbol());
         }
@@ -263,12 +317,22 @@ impl App {
     }
 
     /// Search the local file system for git repositories and show the picker.
+    /// The current repo or the last opened repo is preselected.
     fn search_repos(&mut self) {
         self.repos = find_repos();
-        self.repo_idx = 0;
+        let want = if self.in_repo && !self.root.is_empty() {
+            self.root.clone()
+        } else {
+            read_last_repo()
+        };
+        self.repo_idx = self
+            .repos
+            .iter()
+            .position(|r| *r == want)
+            .unwrap_or(0);
         self.repo_mode = true;
         self.note = if self.repos.is_empty() {
-            String::from("No git repositories found under $HOME or $PWD.")
+            String::from("No git repositories found on the local file system.")
         } else {
             format!(
                 "Found {} repo(s). Press j/k and Enter to open one.",
@@ -288,6 +352,7 @@ impl App {
         self.log.clear();
         self.refresh();
         if self.in_repo {
+            save_last_repo(&self.root);
             self.note = format!("Opened {}", self.root);
         }
     }
@@ -890,7 +955,7 @@ fn plain_report(app: &App) {
             print!("  {}\n", r);
         }
         if app.repos.is_empty() {
-            print!("  (none found under $HOME or $PWD)\n");
+            print!("  (none found on the local file system)\n");
         }
         let _ = std::io::stdout().flush();
         return;
@@ -936,10 +1001,15 @@ fn run_tui(app: &mut App) -> i32 {
 
     let mut quit = false;
     while !quit {
-        if terminal.draw(|frame| draw(frame, app)).is_err() {
-            break;
+        // Render into the current buffer directly instead of Terminal::draw.
+        // Terminal::draw diffs the whole buffer on every frame, which uses a
+        // lot of stack inside the lowered guest and can overflow it.
+        terminal.current_buffer_mut().reset();
+        {
+            let mut frame = terminal.get_frame();
+            draw(&mut frame, app);
         }
-        let ansi = frame_to_ansi(terminal.backend().buffer());
+        let ansi = frame_to_ansi(terminal.current_buffer_mut());
         print!("{ansi}");
         let _ = std::io::stdout().flush();
 
@@ -1028,16 +1098,18 @@ fn run_tui(app: &mut App) -> i32 {
 }
 
 /// Entry point called from Press as `gitpusher_run()@rust`.
-pub fn gitpusher_run() -> i32 {
+#[no_mangle]
+pub extern "C" fn gitpusher_run() -> i32 {
     let mut app = App::new();
     app.refresh();
-    if !app.in_repo {
-        app.search_repos();
-    }
     let is_tty = sh("test -t 0 && test -t 1") == 0;
     if !is_tty {
+        app.search_repos();
         plain_report(&app);
         return 0;
     }
+    // Always start with the global repository menu, then continue in the
+    // chosen repository.
+    app.search_repos();
     run_tui(&mut app)
 }

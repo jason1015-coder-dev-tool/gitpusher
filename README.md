@@ -4,15 +4,17 @@ A terminal UI (TUI) git pusher, built with
 [Press](https://github.com/press-lang/press) and
 [ratatui](https://ratatui.rs/).
 
-Run `gitp` inside a git work tree, or run it anywhere and let it search the
-local file system for git repositories. It tracks uncommitted changes, lets you
-tick or untick individual files, write a commit message, and then either commit
-the ticked files or commit and push to the selected remote.
+Run `gitp` from anywhere. It starts with a menu of git repositories on the
+local file system, opens the one you pick, and then lets you tick or untick
+individual files, write a commit message, and either commit the ticked files or
+commit and push to the selected remote.
 
 ## Features
 
-- Finds local git repositories under `$PWD` and `$HOME` (5 levels deep) and
-  opens the one you pick; press `f` to search again
+- Global repository menu: finds local git repositories across the whole file
+  system (up to 6 levels deep, skipping system and cache directories), so the
+  list is the same no matter where `gitp` is started; the current repo or the
+  last opened repo is preselected, and `f` reopens the menu
 - Branch, tracking state, remotes and uncommitted changes at a glance
 - Pick the remote with `h`/`l` (or ←/→)
 - Tick/untick files with `Space`; ticking stages the file, unticking unstages it
@@ -52,9 +54,11 @@ the deb, rpm and Arch packages, or via the local `./gitp` launcher).
 | `f` | Search the local file system for git repositories |
 | `q` or Ctrl-C | Quit |
 
-In the repo picker: `j`/`k` (or ↑/↓) select a repository, `Enter` opens it,
-`f` searches again, `q` or Ctrl-C quits. The picker also opens automatically
-when `gitp` starts outside a git work tree.
+The repository menu is always shown first: `j`/`k` (or ↑/↓) select a
+repository, `Enter` opens it and continues in that repo, `f` searches again,
+`q` or Ctrl-C quits. The last opened repository is remembered in
+`$XDG_CONFIG_HOME/gitpusher/last-repo` (or `~/.config/gitpusher/last-repo`) and
+is preselected on the next start.
 
 While editing the message, printable keys add text and `Enter` saves. `Ctrl-C`
 always quits.
@@ -89,7 +93,8 @@ Changes (2):
   ?? b.txt
 ```
 
-Outside a repository, the report lists the local repositories found instead:
+Outside a repository, the report lists the local repositories found across the
+file system instead:
 
 ```
 Git Pusher - no repository open
@@ -110,4 +115,5 @@ Local repositories (2):
 | `packaging/`, `.github/workflows/release.yml` | Package scripts and release workflow |
 
 Generated build files (`gitpusher`, `press.ll`, `press.o`, `pressINDEX/`,
-`press_plugins_gen.rs`) are ignored by git.
+`press_plugins_gen.rs`) and the guest build directory (`guest/target/`) are
+ignored by git.
