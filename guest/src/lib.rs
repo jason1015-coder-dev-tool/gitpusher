@@ -560,6 +560,51 @@ impl App {
             self.push();
         }
     }
+
+    /// Text form of everything the screen shows. Used to detect changes made
+    /// outside gitpusher so an idle tick only redraws when something changed.
+    fn snapshot(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}",
+            self.in_repo,
+            self.root,
+            self.branch,
+            self.tracking,
+            self.repo_mode,
+            self.repo_idx,
+            self.selected,
+            self.remote_idx,
+            self.note
+        ));
+        for r in &self.repos {
+            s.push('\u{2}');
+            s.push_str(r);
+        }
+        for r in &self.remotes {
+            s.push('\u{3}');
+            s.push_str(r);
+        }
+        for f in &self.files {
+            s.push('\u{4}');
+            s.push_str(&f.code);
+            s.push(' ');
+            s.push(if f.checked { 'x' } else { ' ' });
+            s.push(' ');
+            s.push_str(&f.path);
+        }
+        for l in &self.recent {
+            s.push('\u{5}');
+            s.push_str(l);
+        }
+        for l in &self.log {
+            s.push('\u{6}');
+            s.push_str(l);
+        }
+        s.push('\u{1}');
+        s.push_str(&self.log_title);
+        s
+    }
 }
 
 fn file_color(code: &str) -> Color {
@@ -897,6 +942,15 @@ enum Key {
     Other,
 }
 
+enum KeyRead {
+    Key(Key),
+    /// No input within the poll timeout. The caller can refresh and redraw.
+    Idle,
+    /// stdin is closed.
+    Eof,
+}
+
+/// Read one byte with a short timeout. Returns None on timeout or EOF.
 fn read_byte() -> Option<u8> {
     use std::io::Read;
     let mut b = [0u8; 1];
@@ -906,30 +960,39 @@ fn read_byte() -> Option<u8> {
     }
 }
 
-fn read_key() -> Option<Key> {
-    let b = read_byte()?;
-    match b {
-        3 => Some(Key::CtrlC),
-        13 | 10 => Some(Key::Enter),
-        127 | 8 => Some(Key::Backspace),
+fn read_key() -> KeyRead {
+    let Some(b) = read_byte() else {
+        // stdin is in raw mode with min 0, so an empty read means the poll
+        // timed out. A real EOF also lands here; the next key will not come.
+        return KeyRead::Idle;
+    };
+    let key = match b {
+        3 => Key::CtrlC,
+        13 | 10 => Key::Enter,
+        127 | 8 => Key::Backspace,
         0x1b => {
-            let b2 = read_byte()?;
+            let Some(b2) = read_byte() else {
+                return KeyRead::Key(Key::Other);
+            };
             if b2 == b'[' || b2 == b'O' {
-                let b3 = read_byte()?;
-                Some(match b3 {
+                let Some(b3) = read_byte() else {
+                    return KeyRead::Key(Key::Other);
+                };
+                match b3 {
                     b'A' => Key::Up,
                     b'B' => Key::Down,
                     b'C' => Key::Right,
                     b'D' => Key::Left,
                     _ => Key::Other,
-                })
+                }
             } else {
-                Some(Key::Other)
+                Key::Other
             }
         }
-        32..=126 => Some(Key::Char(b)),
-        _ => Some(Key::Other),
-    }
+        32..=126 => Key::Char(b),
+        _ => Key::Other,
+    };
+    KeyRead::Key(key)
 }
 
 fn terminal_size() -> (u16, u16) {
@@ -995,25 +1058,49 @@ fn run_tui(app: &mut App) -> i32 {
             return 1;
         }
     };
-    sh("stty raw -echo < /dev/tty");
+    // min 0 + time 10 make reads return after 1s when idle, so the loop can
+    // refresh the repository even when no key is pressed.
+    sh("stty raw -echo min 0 time 10 < /dev/tty");
     print!("\x1b[?1049h\x1b[?25l\x1b[2J");
     let _ = std::io::stdout().flush();
 
     let mut quit = false;
+    let mut dirty = true;
+    let mut last = String::new();
     while !quit {
-        // Render into the current buffer directly instead of Terminal::draw.
-        // Terminal::draw diffs the whole buffer on every frame, which uses a
-        // lot of stack inside the lowered guest and can overflow it.
-        terminal.current_buffer_mut().reset();
-        {
-            let mut frame = terminal.get_frame();
-            draw(&mut frame, app);
+        if dirty {
+            // Render into the current buffer directly instead of Terminal::draw.
+            // Terminal::draw diffs the whole buffer on every frame, which uses a
+            // lot of stack inside the lowered guest and can overflow it.
+            terminal.current_buffer_mut().reset();
+            {
+                let mut frame = terminal.get_frame();
+                draw(&mut frame, app);
+            }
+            let ansi = frame_to_ansi(terminal.current_buffer_mut());
+            print!("{ansi}");
+            let _ = std::io::stdout().flush();
+            dirty = false;
         }
-        let ansi = frame_to_ansi(terminal.current_buffer_mut());
-        print!("{ansi}");
-        let _ = std::io::stdout().flush();
 
-        let Some(key) = read_key() else { break };
+        let key = match read_key() {
+            KeyRead::Key(k) => k,
+            KeyRead::Idle => {
+                // Poll git while idle so changes made outside gitpusher show up
+                // without a key press. Only redraw when the state changed.
+                if app.in_repo || !app.repo_mode {
+                    app.refresh();
+                }
+                let sig = app.snapshot();
+                if sig != last {
+                    last = sig;
+                    dirty = true;
+                }
+                continue;
+            }
+            KeyRead::Eof => break,
+        };
+        dirty = true;
         if app.repo_mode && !app.editing {
             match key {
                 Key::CtrlC => quit = true,
