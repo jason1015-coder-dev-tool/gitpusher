@@ -4,12 +4,15 @@ A terminal UI (TUI) git pusher, built with
 [Press](https://github.com/press-lang/press) and
 [ratatui](https://ratatui.rs/).
 
-Run `gitp` inside a git work tree. It tracks uncommitted changes, lets you tick
-or untick individual files, write a commit message, and then either commit the
-ticked files or commit and push to the selected remote.
+Run `gitp` inside a git work tree, or run it anywhere and let it search the
+local file system for git repositories. It tracks uncommitted changes, lets you
+tick or untick individual files, write a commit message, and then either commit
+the ticked files or commit and push to the selected remote.
 
 ## Features
 
+- Finds local git repositories under `$PWD` and `$HOME` (5 levels deep) and
+  opens the one you pick; press `f` to search again
 - Branch, tracking state, remotes and uncommitted changes at a glance
 - Pick the remote with `h`/`l` (or ←/→)
 - Tick/untick files with `Space`; ticking stages the file, unticking unstages it
@@ -46,7 +49,12 @@ the deb, rpm and Arch packages, or via the local `./gitp` launcher).
 | `h` / `l`, ← / → | Select the remote |
 | `k` / `j`, ↑ / ↓ | Select a changed file |
 | `r` | Refresh status |
+| `f` | Search the local file system for git repositories |
 | `q` or Ctrl-C | Quit |
+
+In the repo picker: `j`/`k` (or ↑/↓) select a repository, `Enter` opens it,
+`f` searches again, `q` or Ctrl-C quits. The picker also opens automatically
+when `gitp` starts outside a git work tree.
 
 While editing the message, printable keys add text and `Enter` saves. `Ctrl-C`
 always quits.
@@ -79,6 +87,15 @@ Remotes: origin
 Changes (2):
    M a.txt
   ?? b.txt
+```
+
+Outside a repository, the report lists the local repositories found instead:
+
+```
+Git Pusher - no repository open
+Local repositories (2):
+  /home/me/proj
+  /home/me/other
 ```
 
 ## Files

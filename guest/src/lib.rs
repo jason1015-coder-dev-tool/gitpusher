@@ -105,6 +105,33 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Run a command in `dir` (the open repository), or in the current directory
+/// when `dir` is empty.
+fn capture_in(dir: &str, command: &str) -> (i32, String) {
+    if dir.is_empty() {
+        return capture(command);
+    }
+    capture(&format!(
+        "cd {} && {{ {command} ; }}",
+        sh_quote(dir)
+    ))
+}
+
+/// Find local git repositories under $PWD and $HOME (up to 5 levels deep).
+/// Heavy build and cache directories are skipped so the search stays fast.
+fn find_repos() -> Vec<String> {
+    let cmd = "find \"$PWD\" \"$HOME\" -maxdepth 5 \\( -name node_modules -o -name target -o -name .cache -o -name .cargo -o -name .rustup -o -name .local -o -name .npm -o -name .nvm \\) -prune -o -name .git -print 2>/dev/null";
+    let (_, out) = capture(cmd);
+    let mut found: Vec<String> = out
+        .lines()
+        .map(|l| l.trim().trim_end_matches("/.git").trim_end_matches('/').to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 fn color_sgr(color: Color, base: &str, bright: &str) -> String {
     match color {
         Color::Reset => String::new(),
@@ -187,6 +214,10 @@ impl FileEntry {
 
 struct App {
     in_repo: bool,
+    dir: String,
+    repos: Vec<String>,
+    repo_idx: usize,
+    repo_mode: bool,
     root: String,
     branch: String,
     tracking: String,
@@ -206,6 +237,10 @@ impl App {
     fn new() -> App {
         App {
             in_repo: false,
+            dir: String::new(),
+            repos: Vec::new(),
+            repo_idx: 0,
+            repo_mode: false,
             root: String::new(),
             branch: String::from("?"),
             tracking: String::new(),
@@ -222,9 +257,44 @@ impl App {
         }
     }
 
+    /// Run a git command in the open repository.
+    fn cap(&self, command: &str) -> (i32, String) {
+        capture_in(&self.dir, command)
+    }
+
+    /// Search the local file system for git repositories and show the picker.
+    fn search_repos(&mut self) {
+        self.repos = find_repos();
+        self.repo_idx = 0;
+        self.repo_mode = true;
+        self.note = if self.repos.is_empty() {
+            String::from("No git repositories found under $HOME or $PWD.")
+        } else {
+            format!(
+                "Found {} repo(s). Press j/k and Enter to open one.",
+                self.repos.len()
+            )
+        };
+    }
+
+    /// Open the repo picked in the list and load its status.
+    fn open_selected_repo(&mut self) {
+        let Some(repo) = self.repos.get(self.repo_idx).cloned() else {
+            return;
+        };
+        self.dir = repo.clone();
+        self.repo_mode = false;
+        self.log_title = String::from(" git output ");
+        self.log.clear();
+        self.refresh();
+        if self.in_repo {
+            self.note = format!("Opened {}", self.root);
+        }
+    }
+
     fn refresh(&mut self) {
-        let (rc, root) = capture("git rev-parse --show-toplevel");
-        self.in_repo = rc == 0;
+        let (rc, root) = self.cap("git rev-parse --show-toplevel");
+        self.in_repo = rc == 0 && !root.trim().is_empty();
         self.root = root.trim().to_string();
         if !self.in_repo {
             self.branch = String::from("?");
@@ -232,10 +302,11 @@ impl App {
             self.remotes.clear();
             self.files.clear();
             self.recent.clear();
-            self.note = String::from("Not a git repository (run from inside one).");
+            self.note = String::from("Not a git repository. Press f to search for local repos.");
             return;
         }
-        let (_, st) = capture("git status --porcelain=v1 -b");
+        self.dir = self.root.clone();
+        let (_, st) = self.cap("git status --porcelain=v1 -b");
         let old_checked: std::collections::HashMap<String, bool> = self
             .files
             .iter()
@@ -278,7 +349,7 @@ impl App {
                 }
             }
         }
-        let (_, rem) = capture("git remote");
+        let (_, rem) = self.cap("git remote");
         self.remotes = rem
             .lines()
             .map(|l| l.trim().to_string())
@@ -290,7 +361,7 @@ impl App {
         if self.selected >= self.files.len() {
             self.selected = self.files.len().saturating_sub(1);
         }
-        let (_, head) = capture("git log --oneline -4");
+        let (_, head) = self.cap("git log --oneline -4");
         self.recent = head
             .lines()
             .map(|l| l.to_string())
@@ -324,17 +395,17 @@ impl App {
         let path = sh_quote(&entry.path);
         let (rc, out) = if !entry.checked {
             let cmd = format!("git add -- {path}");
-            let (rc, out) = capture(&cmd);
+            let (rc, out) = self.cap(&cmd);
             self.set_output(format!("$ {cmd}"), rc, &out);
             (rc, out)
         } else {
-            let (has_head, _) = capture(&format!("git cat-file -e HEAD:{path}"));
+            let (has_head, _) = self.cap(&format!("git cat-file -e HEAD:{path}"));
             let cmd = if has_head == 0 {
                 format!("git restore --staged -- {path}")
             } else {
                 format!("git rm --cached -q -- {path}")
             };
-            let (rc, out) = capture(&cmd);
+            let (rc, out) = self.cap(&cmd);
             self.set_output(format!("$ {cmd}"), rc, &out);
             (rc, out)
         };
@@ -373,7 +444,7 @@ impl App {
             cmd.push(' ');
             cmd.push_str(&sh_quote(p));
         }
-        let (rc, out) = capture(&cmd);
+        let (rc, out) = self.cap(&cmd);
         self.set_output(format!("$ {cmd}"), rc, &out);
         if rc == 0 {
             self.note = format!("Committed {} file(s).", paths.len());
@@ -403,7 +474,7 @@ impl App {
             self.branch.clone()
         };
         let cmd = format!("git push {} {}", sh_quote(&remote), sh_quote(&branch));
-        let (rc, out) = capture(&cmd);
+        let (rc, out) = self.cap(&cmd);
         self.set_output(format!("$ {cmd}"), rc, &out);
         self.note = if rc == 0 {
             format!("Pushed {branch} to {remote}.")
@@ -510,13 +581,58 @@ fn draw(frame: &mut Frame, app: &App) {
         .split(chunks[1]);
 
     // Files list
-    let files_title = format!(" Changes ({}) ", app.files.len());
+    let files_title = if app.repo_mode {
+        format!(" Local git repos ({}) ", app.repos.len())
+    } else {
+        format!(" Changes ({}) ", app.files.len())
+    };
     let files_block = Block::default()
         .borders(Borders::ALL)
         .title(files_title)
         .border_style(Style::default().fg(Color::DarkGray));
-    if !app.in_repo {
-        let p = Paragraph::new("Not a git repository.\nRun gitpusher inside a git work tree.")
+    if app.repo_mode {
+        if app.repos.is_empty() {
+            let p = Paragraph::new("No git repositories found.\nPress f to search again.")
+                .style(Style::default().fg(Color::LightRed))
+                .block(files_block)
+                .wrap(Wrap { trim: false });
+            frame.render_widget(p, main[0]);
+        } else {
+            let inner_h = main[0].height.saturating_sub(2) as usize;
+            let start = if app.repo_idx >= inner_h {
+                app.repo_idx + 1 - inner_h
+            } else {
+                0
+            };
+            let items: Vec<ListItem> = app
+                .repos
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(inner_h)
+                .map(|(i, r)| {
+                    let mut style = Style::default().fg(Color::White);
+                    if i == app.repo_idx {
+                        style = style
+                            .bg(Color::DarkGray)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD);
+                    }
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            if i == app.repo_idx { "> " } else { "  " },
+                            Style::default().fg(Color::Cyan),
+                        ),
+                        Span::raw(r.clone()),
+                    ]))
+                    .style(style)
+                })
+                .collect();
+            let list = List::new(items).block(files_block);
+            frame.render_widget(list, main[0]);
+        }
+    } else if !app.in_repo {
+        let p = Paragraph::new("Not a git repository.\nPress f to search for local repos.")
             .style(Style::default().fg(Color::LightRed))
             .block(files_block)
             .wrap(Wrap { trim: false });
@@ -672,6 +788,16 @@ fn draw(frame: &mut Frame, app: &App) {
             )),
             Line::from(String::new()),
         ]
+    } else if app.repo_mode {
+        vec![
+            Line::from(Span::styled(
+                "[j/k] pick repo   [Enter] open   [f] search again   [q] quit",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(String::new()),
+        ]
     } else {
         vec![
             Line::from(Span::styled(
@@ -681,7 +807,7 @@ fn draw(frame: &mut Frame, app: &App) {
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "k/j file   h/l remote   r refresh   q quit",
+                "k/j file   h/l remote   f find repos   r refresh   q quit",
                 Style::default().fg(Color::DarkGray),
             )),
         ]
@@ -757,6 +883,18 @@ fn terminal_size() -> (u16, u16) {
 }
 
 fn plain_report(app: &App) {
+    if !app.in_repo {
+        print!("Git Pusher - no repository open\n");
+        print!("Local repositories ({}):\n", app.repos.len());
+        for r in &app.repos {
+            print!("  {}\n", r);
+        }
+        if app.repos.is_empty() {
+            print!("  (none found under $HOME or $PWD)\n");
+        }
+        let _ = std::io::stdout().flush();
+        return;
+    }
     print!("Git Pusher - {}\n", app.root);
     print!("Branch: {}\n", app.branch);
     if !app.tracking.is_empty() {
@@ -806,9 +944,30 @@ fn run_tui(app: &mut App) -> i32 {
         let _ = std::io::stdout().flush();
 
         let Some(key) = read_key() else { break };
+        if app.repo_mode && !app.editing {
+            match key {
+                Key::CtrlC => quit = true,
+                Key::Char(b'q') => quit = true,
+                Key::Char(b'j') | Key::Down => {
+                    if app.repo_idx + 1 < app.repos.len() {
+                        app.repo_idx += 1;
+                    }
+                }
+                Key::Char(b'k') | Key::Up => {
+                    if app.repo_idx > 0 {
+                        app.repo_idx -= 1;
+                    }
+                }
+                Key::Char(b'f') => app.search_repos(),
+                Key::Enter => app.open_selected_repo(),
+                _ => {}
+            }
+            continue;
+        }
         match key {
             Key::CtrlC => quit = true,
             Key::Char(b'q') if !app.editing => quit = true,
+            Key::Char(b'f') if !app.editing => app.search_repos(),
             Key::Char(b'm') if !app.editing => {
                 app.editing = true;
                 app.note = String::from("Type the commit message, then press Enter.");
@@ -872,6 +1031,9 @@ fn run_tui(app: &mut App) -> i32 {
 pub fn gitpusher_run() -> i32 {
     let mut app = App::new();
     app.refresh();
+    if !app.in_repo {
+        app.search_repos();
+    }
     let is_tty = sh("test -t 0 && test -t 1") == 0;
     if !is_tty {
         plain_report(&app);
